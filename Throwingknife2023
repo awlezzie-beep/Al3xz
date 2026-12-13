@@ -1,0 +1,332 @@
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+-- Cấu hình Cinematic Sleight
+local CONFIG = {
+    InitialWindupSpeed = 0.64,
+    ShiftlockWindupSpeed = 0.56,
+
+    ThrowReleasePoint = 0.26,
+
+    DriftDuration = 0.48,
+    DriftStartSpeed = 0.072,
+    DriftEndSpeed = 0.013,
+
+    ShiftlockDriftStartSpeed = 0.062,
+    ShiftlockDriftEndSpeed = 0.011,
+
+    RampUpDuration = 0.30,
+    SleightReturnSpeed = 0.72,
+    BlendOutWindow = 0.42,
+
+    MeleeKillSpeed = 0.82
+}
+
+local IGNORED_KEYWORDS = {
+    toy = true, radio = true, teddy = true, boombox = true,
+    balloon = true, pizza = true, gg = true, spray = true
+}
+
+local activeSession = nil
+local activeMeleeSession = nil
+
+local function isIgnoredTool(toolName)
+    local lowerName = string.lower(toolName)
+    for keyword, _ in pairs(IGNORED_KEYWORDS) do
+        if string.find(lowerName, keyword, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasValidTool(character)
+    local tool = character:FindFirstChildOfClass("Tool")
+    return tool and not isIgnoredTool(tool.Name)
+end
+
+local function smootherStep(t)
+    if t <= 0 then return 0 end
+    if t >= 1 then return 1 end
+    return t * t * t * (t * (t * 6 - 15) + 10)
+end
+
+local function easeOutCubic(t)
+    if t <= 0 then return 0 end
+    if t >= 1 then return 1 end
+    local inv = 1 - t
+    return 1 - (inv * inv * inv)
+end
+
+local function isShiftlockActive()
+    return UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+end
+
+local function stopCurrentSession()
+    if activeSession then
+        activeSession.isCleaned = true
+
+        if activeSession.renderConn then
+            activeSession.renderConn:Disconnect()
+        end
+
+        if activeSession.stoppedConn then
+            activeSession.stoppedConn:Disconnect()
+        end
+
+        activeSession = nil
+    end
+end
+
+local function stopMeleeSession()
+    if activeMeleeSession then
+        local session = activeMeleeSession
+        activeMeleeSession = nil
+
+        session.isCleaned = true
+
+        if session.checkConn then
+            session.checkConn:Disconnect()
+        end
+
+        if session.stoppedConn then
+            session.stoppedConn:Disconnect()
+        end
+
+        if session.track and session.track.IsPlaying then
+            session.track:AdjustSpeed(1)
+        end
+    end
+end
+
+local function setupAnimationCatcher(character)
+    stopCurrentSession()
+    stopMeleeSession()
+
+    local humanoid = character:WaitForChild("Humanoid", 5)
+    if not humanoid then return end
+
+    local animator = humanoid:WaitForChild("Animator", 5)
+    if not animator then return end
+
+    animator.AnimationPlayed:Connect(function(track)
+        local anim = track.Animation
+        if not anim then return end
+
+        local animName = string.lower(anim.Name)
+
+        if string.find(animName, "charge", 1, true) then
+            return
+        end
+
+        local isMeleeKill =
+            string.find(animName, "melee", 1, true)
+            or string.find(animName, "kill", 1, true)
+            or string.find(animName, "stab", 1, true)
+
+        if isMeleeKill then
+
+            if not hasValidTool(character) then
+                return
+            end
+
+            stopMeleeSession()
+
+            local session = {
+                isCleaned = false,
+                track = track,
+                checkConn = nil,
+                stoppedConn = nil
+            }
+
+            activeMeleeSession = session
+
+            track:AdjustSpeed(CONFIG.MeleeKillSpeed)
+
+            local function cleanup()
+                if session.isCleaned then return end
+
+                session.isCleaned = true
+
+                if session.checkConn then
+                    session.checkConn:Disconnect()
+                end
+
+                if session.stoppedConn then
+                    session.stoppedConn:Disconnect()
+                end
+
+                if activeMeleeSession == session then
+                    activeMeleeSession = nil
+                end
+            end
+
+            session.checkConn = RunService.Heartbeat:Connect(function()
+                if session.isCleaned then
+                    return
+                end
+
+                if not character.Parent
+                or not track.IsPlaying
+                or not hasValidTool(character) then
+
+                    if track.IsPlaying then
+                        track:AdjustSpeed(1)
+                    end
+
+                    cleanup()
+                end
+            end)
+
+            session.stoppedConn = track.Stopped:Connect(cleanup)
+
+            return
+        end
+
+        if string.find(animName, "throw", 1, true)
+        or string.find(animName, "sleight", 1, true) then
+
+            local tool = character:FindFirstChildOfClass("Tool")
+
+            if not tool or isIgnoredTool(tool.Name) then
+                return
+            end
+
+            stopCurrentSession()
+
+            local shiftlock = isShiftlockActive()
+
+            local initialSpeed = shiftlock
+                and CONFIG.ShiftlockWindupSpeed
+                or CONFIG.InitialWindupSpeed
+
+            local driftStartSpeed = shiftlock
+                and CONFIG.ShiftlockDriftStartSpeed
+                or CONFIG.DriftStartSpeed
+
+            local driftEndSpeed = shiftlock
+                and CONFIG.ShiftlockDriftEndSpeed
+                or CONFIG.DriftEndSpeed
+
+            track.Priority = Enum.AnimationPriority.Action4
+            track:AdjustSpeed(initialSpeed)
+
+            local session = {
+                isCleaned = false,
+                state = 1,
+                phaseStartTime = 0,
+                lastSpeed = initialSpeed,
+                lastWeight = -1,
+                isBlendingOut = false,
+                driftStartSpeed = driftStartSpeed,
+                driftEndSpeed = driftEndSpeed,
+                renderConn = nil,
+                stoppedConn = nil
+            }
+
+            activeSession = session
+
+            local function cleanup()
+                if session.isCleaned then return end
+                stopCurrentSession()
+            end
+
+            session.renderConn = RunService.PreAnimation:Connect(function()
+                if session.isCleaned or not track.IsPlaying or not character.Parent then
+                    cleanup()
+                    return
+                end
+
+                local now = os.clock()
+                local timePos = track.TimePosition
+
+                if session.state == 1 then
+
+                    if timePos >= CONFIG.ThrowReleasePoint then
+                        session.state = 2
+                        session.phaseStartTime = now
+
+                        track:AdjustWeight(1, 0.08)
+                        track:AdjustSpeed(session.driftStartSpeed)
+
+                        session.lastSpeed = session.driftStartSpeed
+                        session.lastWeight = 1
+                    end
+
+                elseif session.state == 2 then
+
+                    local elapsed = now - session.phaseStartTime
+                    local progress = elapsed / CONFIG.DriftDuration
+
+                    if progress >= 1 then
+                        session.state = 3
+                        session.phaseStartTime = now
+                    else
+                        local factor = easeOutCubic(progress)
+
+                        local currentDrift =
+                            session.driftStartSpeed
+                            + (session.driftEndSpeed - session.driftStartSpeed) * factor
+
+                        if math.abs(currentDrift - session.lastSpeed) > 0.0005 then
+                            track:AdjustSpeed(currentDrift)
+                            session.lastSpeed = currentDrift
+                        end
+                    end
+
+                elseif session.state == 3 then
+
+                    local elapsed = now - session.phaseStartTime
+                    local rampProgress = elapsed / CONFIG.RampUpDuration
+                    local smoothFactor = smootherStep(rampProgress)
+
+                    local targetSpeed =
+                        CONFIG.DriftEndSpeed
+                        + (CONFIG.SleightReturnSpeed - CONFIG.DriftEndSpeed) * smoothFactor
+
+                    if math.abs(targetSpeed - session.lastSpeed) > 0.001 then
+                        track:AdjustSpeed(targetSpeed)
+                        session.lastSpeed = targetSpeed
+                    end
+
+                    local length = track.Length
+
+                    if length > 0 then
+                        local timeRemaining = length - timePos
+
+                        if timeRemaining <= CONFIG.BlendOutWindow then
+
+                            if not session.isBlendingOut then
+                                session.isBlendingOut = true
+
+                                local fadeDuration =
+                                    math.max(
+                                        timeRemaining / math.max(session.lastSpeed, 0.05),
+                                        0.12
+                                    )
+
+                                track:AdjustWeight(0, fadeDuration)
+                            end
+
+                            if timeRemaining <= 0.03 then
+                                track:Stop(0.16)
+                                cleanup()
+                            end
+                        end
+                    end
+                end
+            end)
+
+            session.stoppedConn = track.Stopped:Connect(cleanup)
+        end
+    end)
+end
+
+if LocalPlayer.Character then
+    setupAnimationCatcher(LocalPlayer.Character)
+end
+
+LocalPlayer.CharacterAdded:Connect(setupAnimationCatcher)
